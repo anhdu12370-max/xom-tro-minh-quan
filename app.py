@@ -1,3 +1,5 @@
+import base64
+import os
 import random
 import re
 import smtplib
@@ -43,6 +45,7 @@ ROOM_COLUMNS = [
     "other_note",
     "elec_rate",
     "meter_serial",
+    "meter_photo",
     "elec_prev",
     "elec_curr",
     "billing_month",
@@ -80,38 +83,12 @@ FEEDBACK_COLUMNS = [
     "updated_at",
 ]
 
+UPLOAD_PHOTO_DIR = "meter_photos"
+
 
 # ==============================================================================
-# 2. HÀM ĐỌC / GHI GOOGLE SHEETS (CACHE + SESSION_STATE + RETRY 429)
+# 2. ĐỌC SECRETS AN TOÀN (TRÁNH KeyError & SAI PASS DO KHOẢNG TRẮNG)
 # ==============================================================================
-def _is_429(exc: Exception) -> bool:
-    if isinstance(exc, APIError):
-        resp = getattr(exc, "response", None)
-        code = getattr(resp, "status_code", None)
-        if code == 429:
-            return True
-    msg = str(exc)
-    return "429" in msg or "Quota exceeded" in msg or "Read requests per minute" in msg
-
-
-def _call_with_retry(
-    fn: Callable[[], Any],
-    max_retries: int = 4,
-    base_delay: float = 1.0,
-) -> Any:
-    last_exc: Exception | None = None
-    for attempt in range(max_retries + 1):
-        try:
-            return fn()
-        except Exception as exc:
-            last_exc = exc
-            if not _is_429(exc) or attempt == max_retries:
-                raise
-            sleep_s = base_delay * (2**attempt) + random.uniform(0.2, 0.7)
-            time.sleep(sleep_s)
-    raise last_exc  # pragma: no cover
-
-
 def _extract_sheet_id(raw: Any) -> str:
     if not raw:
         return ""
@@ -138,16 +115,114 @@ def get_spreadsheet_id() -> str:
                 sec.get("url"),
                 sec.get("spreadsheet"),
             ])
-
     for val in candidates:
         sheet_id = _extract_sheet_id(val)
         if sheet_id:
             return sheet_id
+    raise KeyError("Thiếu spreadsheet_id trong st.secrets.")
 
-    raise KeyError(
-        "Không tìm thấy spreadsheet_id trong st.secrets. "
-        "Hãy thêm dòng spreadsheet_id = \"<ID_SHEET>\" vào Secrets của Streamlit Cloud."
+
+def get_admin_password() -> str:
+    candidates: list[Any] = [
+        st.secrets.get("admin_password"),
+        st.secrets.get("ADMIN_PASSWORD"),
+        st.secrets.get("admin_pass"),
+    ]
+    for section in ("auth", "admin", "secrets"):
+        sec = st.secrets.get(section)
+        if isinstance(sec, dict):
+            candidates.extend([
+                sec.get("admin_password"),
+                sec.get("password"),
+            ])
+    for val in candidates:
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def get_bg_image_source() -> str:
+    candidates: list[Any] = [
+        st.secrets.get("bg_image_url"),
+        st.secrets.get("background_image"),
+        st.secrets.get("bg_image"),
+    ]
+    for section in ("app", "ui", "theme"):
+        sec = st.secrets.get(section)
+        if isinstance(sec, dict):
+            candidates.extend([
+                sec.get("bg_image_url"),
+                sec.get("background_image"),
+                sec.get("bg_image"),
+            ])
+    for val in candidates:
+        if val and str(val).strip():
+            return str(val).strip()
+    for local_candidate in ("background.jpg", "background.png", "bg.jpg", "bg.png"):
+        if os.path.exists(local_candidate):
+            return local_candidate
+    return ""
+
+
+def apply_post_login_background() -> None:
+    if st.session_state.get("auth_role") is None:
+        return
+    src = get_bg_image_source()
+    if not src:
+        return
+
+    if os.path.exists(src):
+        with open(src, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("utf-8")
+        ext = os.path.splitext(src)[1].lower().lstrip(".") or "jpeg"
+        mime = "image/jpeg" if ext == "jpg" else f"image/{ext}"
+        css_url = f"data:{mime};base64,{b64}"
+    else:
+        css_url = src
+
+    st.markdown(
+        f"""
+        <style>
+        .stApp {{
+            background-image: linear-gradient(rgba(255,255,255,0.86), rgba(255,255,255,0.86)), url("{css_url}");
+            background-size: cover;
+            background-position: center;
+            background-attachment: fixed;
+        }}
+        .block-container {{
+            background: rgba(255, 255, 255, 0.78);
+            border-radius: 12px;
+            padding-top: 1.5rem;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
+
+
+# ==============================================================================
+# 3. ĐỌC / GHI GOOGLE SHEETS (CACHE + SESSION_STATE + RETRY 429)
+# ==============================================================================
+def _is_429(exc: Exception) -> bool:
+    if isinstance(exc, APIError):
+        resp = getattr(exc, "response", None)
+        if getattr(resp, "status_code", None) == 429:
+            return True
+    msg = str(exc)
+    return "429" in msg or "Quota exceeded" in msg or "Read requests per minute" in msg
+
+
+def _call_with_retry(fn: Callable[[], Any], max_retries: int = 4, base_delay: float = 1.0) -> Any:
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            if not _is_429(exc) or attempt == max_retries:
+                raise
+            time.sleep(base_delay * (2**attempt) + random.uniform(0.2, 0.7))
+    raise last_exc  # pragma: no cover
 
 
 @st.cache_resource
@@ -173,11 +248,7 @@ def _fetch_records_cached(sheet_name: str, _cache_bust: int = 0) -> list[dict[st
     return _call_with_retry(_op)
 
 
-def load_sheet_df(
-    sheet_name: str,
-    columns: list[str],
-    force_refresh: bool = False,
-) -> pd.DataFrame:
+def load_sheet_df(sheet_name: str, columns: list[str], force_refresh: bool = False) -> pd.DataFrame:
     state_key = f"df_{sheet_name}"
     bust_key = f"bust_{sheet_name}"
     warn_key = f"warn_{sheet_name}"
@@ -204,7 +275,7 @@ def load_sheet_df(
         if _is_429(exc):
             st.session_state[warn_key] = (
                 f"Tạm chạm giới hạn 429 khi đọc tab '{sheet_name}'. "
-                "Đang giữ dữ liệu phiên hiện tại để không bị reset."
+                "Đang giữ dữ liệu phiên hiện tại để tránh reset."
             )
             if state_key in st.session_state and isinstance(st.session_state[state_key], pd.DataFrame):
                 return st.session_state[state_key].copy()
@@ -284,11 +355,9 @@ def upsert_row_by_key(
                 if k in cur_df.columns:
                     cur_df.loc[mask, k] = v
         else:
-            new_row = {c: payload.get(c, "") for c in columns}
-            cur_df = pd.concat([cur_df, pd.DataFrame([new_row])], ignore_index=True)
+            cur_df = pd.concat([cur_df, pd.DataFrame([{c: payload.get(c, "") for c in columns}])], ignore_index=True)
     else:
-        new_row = {c: payload.get(c, "") for c in columns}
-        cur_df = pd.DataFrame([new_row])
+        cur_df = pd.DataFrame([{c: payload.get(c, "") for c in columns}])
 
     st.session_state[state_key] = cur_df
     st.session_state[f"bust_{sheet_name}"] = st.session_state.get(f"bust_{sheet_name}", 0) + 1
@@ -308,14 +377,11 @@ def append_history_row(payload: dict[str, Any]) -> tuple[bool, str]:
         values = ws.get_all_values()
         if not values:
             ws.append_row(HISTORY_COLUMNS, value_input_option="USER_ENTERED")
-        row_values = [payload.get(c, "") for c in HISTORY_COLUMNS]
-        ws.append_row(row_values, value_input_option="USER_ENTERED")
+        ws.append_row([payload.get(c, "") for c in HISTORY_COLUMNS], value_input_option="USER_ENTERED")
 
     try:
         _call_with_retry(_op)
     except Exception as exc:
-        if _is_429(exc):
-            return False, "Chưa ghi được lịch sử do 429."
         return False, f"Lỗi ghi lịch sử: {exc}"
 
     st.session_state["bust_history"] = st.session_state.get("bust_history", 0) + 1
@@ -324,7 +390,7 @@ def append_history_row(payload: dict[str, Any]) -> tuple[bool, str]:
 
 
 # ==============================================================================
-# 3. TIỆN ÍCH TÍNH TOÁN & GỬI GMAIL
+# 4. TIỆN ÍCH TÍNH TOÁN, ẢNH CÔNG TƠ & GMAIL
 # ==============================================================================
 def to_int(val: Any, default: int = 0) -> int:
     try:
@@ -340,18 +406,28 @@ def calc_invoice(row: dict[str, Any]) -> dict[str, int]:
     elec_used = max(0, elec_curr - elec_prev)
     elec_rate = to_int(row.get("elec_rate"), 3500)
     elec_amount = elec_used * elec_rate
+    total = (
+        elec_amount
+        + to_int(row.get("rent"))
+        + to_int(row.get("water_fee"))
+        + to_int(row.get("trash_fee"))
+        + to_int(row.get("security_fee"))
+        + to_int(row.get("other_fee"))
+    )
+    return {"elec_used": elec_used, "elec_amount": elec_amount, "total_amount": total}
 
-    rent = to_int(row.get("rent"))
-    water_fee = to_int(row.get("water_fee"))
-    trash_fee = to_int(row.get("trash_fee"))
-    security_fee = to_int(row.get("security_fee"))
-    other_fee = to_int(row.get("other_fee"))
-    total = elec_amount + rent + water_fee + trash_fee + security_fee + other_fee
-    return {
-        "elec_used": elec_used,
-        "elec_amount": elec_amount,
-        "total_amount": total,
-    }
+
+def save_meter_photo(uploaded_file: Any, room_id: str, billing_month: str) -> str:
+    if uploaded_file is None:
+        return ""
+    os.makedirs(UPLOAD_PHOTO_DIR, exist_ok=True)
+    ext = os.path.splitext(uploaded_file.name)[1].lower() or ".jpg"
+    safe_month = re.sub(r"[^0-9-]", "", billing_month) or datetime.now().strftime("%Y-%m")
+    filename = f"{room_id}_{safe_month}_{datetime.now().strftime('%H%M%S')}{ext}"
+    out_path = os.path.join(UPLOAD_PHOTO_DIR, filename)
+    with open(out_path, "wb") as f:
+        f.write(uploaded_file.getbuffer())
+    return out_path
 
 
 def send_feedback_email(subject: str, body: str) -> None:
@@ -363,18 +439,19 @@ def send_feedback_email(subject: str, body: str) -> None:
     msg["From"] = cfg["sender"]
     msg["To"] = cfg["receiver"]
     msg.set_content(body)
-
     with smtplib.SMTP_SSL(cfg["host"], int(cfg.get("port", 465)), timeout=15) as server:
         server.login(cfg["sender"], cfg["app_password"])
         server.send_message(msg)
 
 
 # ==============================================================================
-# 4. ĐĂNG NHẬP & ĐIỀU HƯỚNG
+# 5. ĐĂNG NHẬP, CHUÔNG PHẢN ÁNH & ĐIỀU HƯỚNG
 # ==============================================================================
 st.session_state.setdefault("auth_role", None)
 st.session_state.setdefault("auth_room_id", None)
 st.session_state.setdefault("page", "overview")
+
+apply_post_login_background()
 
 st.title(f"🏠 {PROPERTY_NAME}")
 st.caption(PROPERTY_ADDRESS)
@@ -386,11 +463,8 @@ for warn_key in ("warn_rooms", "warn_feedback"):
     if st.session_state.get(warn_key):
         st.warning(st.session_state[warn_key])
 
-new_count = 0
-proc_count = 0
-if not df_feedback.empty and "status" in df_feedback.columns:
-    new_count = int((df_feedback["status"] == "Mới gửi").sum())
-    proc_count = int((df_feedback["status"] == "Đang xử lý").sum())
+new_count = int((df_feedback["status"] == "Mới gửi").sum()) if not df_feedback.empty else 0
+proc_count = int((df_feedback["status"] == "Đang xử lý").sum()) if not df_feedback.empty else 0
 
 with st.sidebar:
     st.subheader("Phiên đăng nhập")
@@ -399,21 +473,19 @@ with st.sidebar:
         with st.form("login_form", clear_on_submit=False):
             if role_choice == "Admin":
                 pwd = st.text_input("Mật khẩu Admin", type="password")
-                submitted_login = st.form_submit_button("Đăng nhập")
-                if submitted_login:
-                    admin_pwd = str(st.secrets.get("admin_password", ""))
-                    if admin_pwd and pwd == admin_pwd:
+                if st.form_submit_button("Đăng nhập"):
+                    expected = get_admin_password()
+                    if expected and pwd.strip() == expected:
                         st.session_state["auth_role"] = "admin"
                         st.session_state["auth_room_id"] = None
                         st.rerun()
                     else:
-                        st.error("Sai mật khẩu Admin.")
+                        st.error("Sai mật khẩu Admin (kiểm tra lại Secrets).")
             else:
                 room_opts = df_rooms["room_id"].astype(str).tolist() if not df_rooms.empty else []
                 sel_room = st.selectbox("Chọn phòng", room_opts) if room_opts else ""
                 room_pwd = st.text_input("Mật khẩu phòng", type="password")
-                submitted_login = st.form_submit_button("Đăng nhập")
-                if submitted_login and sel_room:
+                if st.form_submit_button("Đăng nhập") and sel_room:
                     row_match = df_rooms[df_rooms["room_id"].astype(str) == str(sel_room)]
                     expected_pwd = str(row_match.iloc[0]["password"]).strip() if not row_match.empty else ""
                     if room_pwd.strip() == expected_pwd:
@@ -424,9 +496,9 @@ with st.sidebar:
                         st.error("Sai mật khẩu phòng.")
     else:
         st.success(f"Đang đăng nhập: {st.session_state['auth_role'].upper()}")
-        if st.button("🔄 Làm mới dữ liệu từ Sheet"):
-            df_rooms = load_sheet_df("rooms", ROOM_COLUMNS, force_refresh=True)
-            df_feedback = load_sheet_df("feedback", FEEDBACK_COLUMNS, force_refresh=True)
+        if st.button("🔄 Làm mới từ Sheet"):
+            load_sheet_df("rooms", ROOM_COLUMNS, force_refresh=True)
+            load_sheet_df("feedback", FEEDBACK_COLUMNS, force_refresh=True)
             st.rerun()
         if st.button("Đăng xuất"):
             st.session_state["auth_role"] = None
@@ -435,14 +507,20 @@ with st.sidebar:
 
     st.divider()
     if st.session_state["auth_role"] == "admin":
-        bell_text = f"🔔 Phản ánh: {new_count} mới | {proc_count} đang xử lý"
-        st.info(bell_text if (new_count or proc_count) else "🔔 Không có phản ánh chờ xử lý")
+        if new_count > 0:
+            st.error(f"🔴 Chuông: {new_count} phản ánh mới gửi | {proc_count} đang xử lý")
+        elif proc_count > 0:
+            st.warning(f"🟡 Chuông: {proc_count} phản ánh đang xử lý")
+        else:
+            st.caption("🔔 Không có phản ánh chờ xử lý")
+
         st.session_state["page"] = st.radio(
             "Điều hướng",
-            ["overview", "edit_room", "feedback"],
+            ["overview", "edit_room", "history", "feedback"],
             format_func=lambda x: {
-                "overview": "Tổng quan & Hóa đơn",
+                "overview": "Tổng quan & Biểu đồ",
                 "edit_room": "Nhập công tơ / Sửa phòng",
+                "history": "Lịch sử các tháng",
                 "feedback": "Xử lý phản ánh",
             }[x],
         )
@@ -450,10 +528,7 @@ with st.sidebar:
         st.session_state["page"] = st.radio(
             "Điều hướng",
             ["tenant_bill", "send_feedback"],
-            format_func=lambda x: {
-                "tenant_bill": "Hóa đơn phòng tôi",
-                "send_feedback": "Gửi phản ánh",
-            }[x],
+            format_func=lambda x: {"tenant_bill": "Hóa đơn phòng tôi", "send_feedback": "Gửi phản ánh"}[x],
         )
 
 if st.session_state["auth_role"] is None:
@@ -466,7 +541,7 @@ if st.button("⬅️ Back"):
 
 
 # ==============================================================================
-# 5. GIAO DIỆN ADMIN
+# 6. GIAO DIỆN ADMIN
 # ==============================================================================
 if st.session_state["auth_role"] == "admin":
     page = st.session_state["page"]
@@ -476,24 +551,25 @@ if st.session_state["auth_role"] == "admin":
         if df_rooms.empty:
             st.warning("Chưa có dữ liệu phòng trong tab `rooms`.")
         else:
-            display_rows = []
+            rows_ui = []
             for _, r in df_rooms.iterrows():
                 calc = calc_invoice(r.to_dict())
-                display_rows.append(
-                    {
-                        "Mã phòng": r["room_id"],
-                        "Phòng": r["room_name"],
-                        "Khách": r["tenant_name"],
-                        "Tháng": r["billing_month"],
-                        "Điện cũ": r["elec_prev"],
-                        "Điện mới": r["elec_curr"],
-                        "Tiền điện": calc["elec_amount"],
-                        "Tiền phòng": to_int(r["rent"]),
-                        "Tổng cộng": calc["total_amount"],
-                        "Trạng thái": r["status"],
-                    }
-                )
-            st.dataframe(pd.DataFrame(display_rows), use_container_width=True, hide_index=True)
+                rows_ui.append({
+                    "Mã phòng": r["room_id"],
+                    "Phòng": r["room_name"],
+                    "Khách": r["tenant_name"],
+                    "Tháng": r["billing_month"],
+                    "Điện cũ": r["elec_prev"],
+                    "Điện mới": r["elec_curr"],
+                    "Tiền điện": calc["elec_amount"],
+                    "Tiền phòng": to_int(r["rent"]),
+                    "Tổng cộng": calc["total_amount"],
+                    "Trạng thái": r["status"],
+                })
+            df_ui = pd.DataFrame(rows_ui)
+            st.dataframe(df_ui, use_container_width=True, hide_index=True)
+            st.subheader("Biểu đồ doanh thu theo phòng")
+            st.bar_chart(df_ui.set_index("Mã phòng")["Tổng cộng"])
 
     elif page == "edit_room":
         st.subheader("Cập nhật công tơ & thông tin phòng")
@@ -506,9 +582,7 @@ if st.session_state["auth_role"] == "admin":
         else:
             selected_id = ""
             cur = {c: "" for c in ROOM_COLUMNS}
-            cur["elec_rate"] = 3500
-            cur["billing_month"] = datetime.now().strftime("%Y-%m")
-            cur["status"] = "Chưa thu"
+            cur.update({"elec_rate": 3500, "billing_month": datetime.now().strftime("%Y-%m"), "status": "Chưa thu"})
 
         with st.form("room_form"):
             c1, c2, c3 = st.columns(3)
@@ -536,11 +610,11 @@ if st.session_state["auth_role"] == "admin":
             elec_prev = c14.number_input("Chỉ số điện cũ", min_value=0, value=to_int(cur.get("elec_prev")), step=1)
             elec_curr = c15.number_input("Chỉ số điện mới", min_value=0, value=to_int(cur.get("elec_curr")), step=1)
 
+            meter_photo_file = st.file_uploader("Ảnh công tơ (tùy chọn)", type=["jpg", "jpeg", "png"])
             other_note = st.text_input("Ghi chú phụ phí", value=str(cur.get("other_note", "")))
             status = st.selectbox("Trạng thái thanh toán", ["Chưa thu", "Đã thu"], index=0 if cur.get("status") != "Đã thu" else 1)
             save_history = st.checkbox("Ghi thêm bản sao vào tab `history`", value=True)
             confirm_save = st.checkbox("Xác nhận lưu thay đổi này")
-
             submitted = st.form_submit_button("💾 Lưu phòng")
 
         if submitted:
@@ -550,6 +624,10 @@ if st.session_state["auth_role"] == "admin":
                 st.error("Chỉ số điện mới không được nhỏ hơn chỉ số cũ.")
             else:
                 final_id = selected_id if mode == "Sửa phòng hiện có" else room_id.strip()
+                photo_path = str(cur.get("meter_photo", ""))
+                if meter_photo_file is not None:
+                    photo_path = save_meter_photo(meter_photo_file, final_id, billing_month)
+
                 payload = {
                     "room_id": final_id,
                     "room_name": room_name.strip(),
@@ -564,6 +642,7 @@ if st.session_state["auth_role"] == "admin":
                     "other_note": other_note.strip(),
                     "elec_rate": int(elec_rate),
                     "meter_serial": meter_serial.strip(),
+                    "meter_photo": photo_path,
                     "elec_prev": int(elec_prev),
                     "elec_curr": int(elec_curr),
                     "billing_month": billing_month.strip(),
@@ -575,7 +654,7 @@ if st.session_state["auth_role"] == "admin":
                     st.success(msg)
                     if save_history:
                         calc = calc_invoice(payload)
-                        hist_payload = {
+                        append_history_row({
                             "billing_month": payload["billing_month"],
                             "room_id": payload["room_id"],
                             "room_name": payload["room_name"],
@@ -592,10 +671,20 @@ if st.session_state["auth_role"] == "admin":
                             "other_note": payload["other_note"],
                             "total_amount": calc["total_amount"],
                             "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        }
-                        append_history_row(hist_payload)
+                        })
                 else:
                     st.error(msg)
+
+    elif page == "history":
+        st.subheader("Lịch sử hóa đơn theo tháng")
+        df_hist = load_sheet_df("history", HISTORY_COLUMNS, force_refresh=False)
+        if df_hist.empty:
+            st.info("Chưa có dữ liệu ở tab `history`.")
+        else:
+            months = ["Tất cả"] + sorted(df_hist["billing_month"].astype(str).unique().tolist(), reverse=True)
+            sel_m = st.selectbox("Lọc theo tháng", months)
+            view_df = df_hist if sel_m == "Tất cả" else df_hist[df_hist["billing_month"].astype(str) == sel_m]
+            st.dataframe(view_df, use_container_width=True, hide_index=True)
 
     elif page == "feedback":
         st.subheader("Quản lý phản ánh của khách")
@@ -606,25 +695,17 @@ if st.session_state["auth_role"] == "admin":
             fb_ids = df_feedback["feedback_id"].astype(str).tolist()
             sel_fb = st.selectbox("Chọn mã phản ánh", fb_ids)
             cur_fb = df_feedback[df_feedback["feedback_id"].astype(str) == sel_fb].iloc[0].to_dict()
-            new_status = st.selectbox(
-                "Trạng thái xử lý",
-                ["Mới gửi", "Đang xử lý", "Đã xử lý"],
-                index=["Mới gửi", "Đang xử lý", "Đã xử lý"].index(cur_fb.get("status", "Mới gửi"))
-                if cur_fb.get("status") in ["Mới gửi", "Đang xử lý", "Đã xử lý"]
-                else 0,
-            )
+            opts = ["Mới gửi", "Đang xử lý", "Đã xử lý"]
+            new_status = st.selectbox("Trạng thái xử lý", opts, index=opts.index(cur_fb.get("status", "Mới gửi")) if cur_fb.get("status") in opts else 0)
             if st.button("Cập nhật trạng thái"):
                 cur_fb["status"] = new_status
                 cur_fb["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 ok, msg = upsert_row_by_key("feedback", "feedback_id", cur_fb, FEEDBACK_COLUMNS)
-                if ok:
-                    st.success(msg)
-                else:
-                    st.error(msg)
+                st.success(msg) if ok else st.error(msg)
 
 
 # ==============================================================================
-# 6. GIAO DIỆN KHÁCH THUÊ
+# 7. GIAO DIỆN KHÁCH THUÊ
 # ==============================================================================
 else:
     room_id = str(st.session_state["auth_room_id"])
@@ -642,13 +723,15 @@ else:
         c1.metric("Tiền điện", f"{calc['elec_amount']:,} đ", f"{calc['elec_used']} kWh")
         c2.metric("Tiền phòng", f"{to_int(row.get('rent')):,} đ")
         c3.metric("Tổng thanh toán", f"{calc['total_amount']:,} đ")
-
         st.write(
             f"- Công tơ: `{row.get('meter_serial', '')}` | Cũ: `{row.get('elec_prev', '')}` -> Mới: `{row.get('elec_curr', '')}`\n"
             f"- Nước: `{to_int(row.get('water_fee')):,} đ` | Rác: `{to_int(row.get('trash_fee')):,} đ` | An ninh: `{to_int(row.get('security_fee')):,} đ`\n"
             f"- Phụ phí: `{to_int(row.get('other_fee')):,} đ` ({row.get('other_note', '')})\n"
             f"- Trạng thái: **{row.get('status', 'Chưa thu')}**"
         )
+        photo_path = str(row.get("meter_photo", "")).strip()
+        if photo_path and os.path.exists(photo_path):
+            st.image(photo_path, caption="Ảnh công tơ gần nhất", width=360)
     else:
         st.subheader("Gửi phản ánh tới ban quản lý")
         with st.form("fb_form"):
