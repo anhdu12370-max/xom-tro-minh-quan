@@ -500,7 +500,7 @@ def get_gsheet_client():
         pass
     return None
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def _fetch_gsheet_records(sheet_name):
     sh = get_gsheet_client()
     if sh is None:
@@ -549,7 +549,7 @@ def write_table(df, sheet_name, csv_file):
     st.session_state[cache_key] = df.copy()
     sh = get_gsheet_client()
     if sh is not None:
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 try:
                     ws = sh.worksheet(sheet_name)
@@ -561,7 +561,7 @@ def write_table(df, sheet_name, csv_file):
                 _fetch_gsheet_records.clear()
                 return
             except Exception as e:
-                if _is_quota_429(e) and attempt < 2:
+                if _is_quota_429(e) and attempt < 1:
                     time.sleep(1.5 * (2 ** attempt))
                     continue
                 st.error(f"Lỗi ghi Google Sheets: {e}")
@@ -1048,6 +1048,7 @@ def confirm_close_month_dialog(df_rooms, calc_df, thang_ghi, gia_dien):
             write_table(next_df, "rooms", ROOMS_FILE)
             if next_thang != thang_ghi:
                 save_config(gia_dien, next_thang)
+            st.session_state.pop("draft_rooms_df", None)
             st.session_state.editor_key += 1
             st.toast(f"Đã chốt sổ {thang_ghi} và chuyển sang kỳ {next_thang}!", icon="🎉")
             st.rerun()
@@ -1149,10 +1150,14 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
     ])
 
     with tab1:
-        st.info("💡 Chỉnh sửa bất kỳ ô nào trên bảng dưới đây — phần mềm sẽ **hỏi xác nhận và tự động lưu ngay lập tức**.")
+        st.info("💡 Nhập hết các phòng rồi mới bấm **💾 Lưu toàn bộ bảng** (không tự lưu từng ô để tránh lỗi 429 & reset bảng).")
         display_edit_cols = [c for c in df.columns if c != "Ảnh công tơ"]
+        base_editor_df = st.session_state.get("draft_rooms_df")
+        if base_editor_df is None or list(base_editor_df.columns) != display_edit_cols or len(base_editor_df) != len(df):
+            base_editor_df = df[display_edit_cols].copy()
+
         edited_sub_df = st.data_editor(
-            df[display_edit_cols],
+            base_editor_df,
             key=f"room_editor_{st.session_state.editor_key}",
             num_rows="fixed",
             use_container_width=True,
@@ -1170,11 +1175,23 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
                 "Ghi chú": st.column_config.TextColumn(width="medium"),
             }
         )
-        edited_full_df = edited_sub_df.copy()
-        edited_full_df["Ảnh công tơ"] = df["Ảnh công tơ"].values
-        pending_changes = get_changes_summary(df, edited_full_df)
-        if pending_changes:
-            confirm_instant_change_dialog(edited_full_df, pending_changes)
+        st.session_state["draft_rooms_df"] = edited_sub_df.copy()
+
+        col_save, col_discard = st.columns([2, 1])
+        with col_save:
+            if st.button("💾 Lưu toàn bộ bảng lên Google Sheets", type="primary", use_container_width=True):
+                edited_full_df = edited_sub_df.copy()
+                edited_full_df["Ảnh công tơ"] = df["Ảnh công tơ"].values
+                write_table(edited_full_df, "rooms", ROOMS_FILE)
+                st.session_state.pop("draft_rooms_df", None)
+                st.session_state.editor_key += 1
+                st.toast("Đã lưu toàn bộ bảng!", icon="✅")
+                st.rerun()
+        with col_discard:
+            if st.button("↩️ Hủy bản nháp", use_container_width=True):
+                st.session_state.pop("draft_rooms_df", None)
+                st.session_state.editor_key += 1
+                st.rerun()
 
         calc_df = df.copy()
         dien_cu_s = pd.to_numeric(calc_df["Điện cũ"], errors="coerce").fillna(0)
