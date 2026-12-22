@@ -908,6 +908,14 @@ def render_customer_view(df_rooms, gia_dien, thang_ghi, df_fb_all):
         if not my_hist.empty:
             cols_show = [c for c in ["Kỳ thu", "Ngày chốt", "Seri công tơ", "Điện cũ", "Điện mới", "Số kWh", "Tiền điện", "Tiền nước", "Tiền rác", "An ninh", "Tiền khác", "Ghi chú", "Tiền phòng", "Tổng cộng", "Đã thu"] if c in my_hist.columns]
             st.dataframe(my_hist[cols_show], use_container_width=True, hide_index=True)
+            if "Ảnh công tơ" in my_hist.columns:
+                hist_photos = my_hist[my_hist["Ảnh công tơ"].astype(str).str.startswith("data:image")]
+                if not hist_photos.empty:
+                    st.markdown("**📸 Kho ảnh công tơ các kỳ trước:**")
+                    p_cols = st.columns(2)
+                    for i_p, (_, r_p) in enumerate(hist_photos.iterrows()):
+                        with p_cols[i_p % 2]:
+                            st.image(r_p["Ảnh công tơ"], caption=f"Kỳ {r_p.get('Kỳ thu', '')} • {r_p.get('Điện cũ', '')} ➔ {r_p.get('Điện mới', '')}", use_container_width=True)
             if "Kỳ thu" in my_hist.columns and "Số kWh" in my_hist.columns:
                 st.bar_chart(my_hist.iloc[::-1].set_index("Kỳ thu")[["Số kWh"]], color="#f59e0b")
         else:
@@ -1031,7 +1039,7 @@ def confirm_close_month_dialog(df_rooms, calc_df, thang_ghi, gia_dien):
                 for _, r in valid_emails.iterrows():
                     subj = f"[Xóm Trọ Minh Quân] Thông báo tiền phòng kỳ {thang_ghi} - {r['Phòng']}"
                     send_invoice_email(r["Email khách"], subj, build_invoice_message(r, thang_ghi, gia_dien), str(r.get("Ảnh công tơ", "")))
-            record_df = calc_df.drop(columns=[c for c in ["Mật khẩu phòng", "Ảnh công tơ"] if c in calc_df.columns]).copy()
+            record_df = calc_df.drop(columns=[c for c in ["Mật khẩu phòng"] if c in calc_df.columns]).copy()
             record_df.insert(0, "Kỳ thu", thang_ghi)
             record_df.insert(1, "Ngày chốt", get_vn_now().strftime("%d/%m/%Y %H:%M"))
             record_df["Đơn giá điện"] = gia_dien
@@ -1316,7 +1324,20 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
                 view_df = view_df[view_df["Kỳ thu"] == chon_ky]
             if chon_phong != "Tất cả":
                 view_df = view_df[view_df["Phòng"] == chon_phong]
-            st.dataframe(view_df, use_container_width=True, hide_index=True)
+            hist_cols_show = [c for c in view_df.columns if c != "Ảnh công tơ"]
+            st.dataframe(view_df[hist_cols_show], use_container_width=True, hide_index=True)
+            if "Ảnh công tơ" in view_df.columns:
+                photos_view = view_df[view_df["Ảnh công tơ"].astype(str).str.startswith("data:image")]
+                if not photos_view.empty:
+                    st.markdown(f"**📸 Ảnh công tơ đã lưu trong lịch sử ({len(photos_view)} ảnh):**")
+                    g_cols = st.columns(3)
+                    for i_g, (_, r_g) in enumerate(photos_view.iterrows()):
+                        with g_cols[i_g % 3]:
+                            st.image(
+                                r_g["Ảnh công tơ"],
+                                caption=f"{r_g.get('Phòng', '')} • Kỳ {r_g.get('Kỳ thu', '')} • {r_g.get('Điện cũ', '')} ➔ {r_g.get('Điện mới', '')}",
+                                use_container_width=True
+                            )
             st.download_button("📥 Tải lịch sử (.csv)", data=view_df.to_csv(index=False).encode("utf-8-sig"), file_name=f"lich_su_xom_tro_minh_quan_{chon_ky.replace('/', '-')}.csv", mime="text/csv")
         else:
             st.info("Chưa có dữ liệu lịch sử.")
