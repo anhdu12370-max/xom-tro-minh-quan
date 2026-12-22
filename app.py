@@ -725,7 +725,9 @@ def load_rooms():
     df["Seri công tơ"] = df["Seri công tơ"].fillna("").astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
     df["Ghi chú"] = df["Ghi chú"].fillna("").astype(str)
     df["Ảnh công tơ"] = df["Ảnh công tơ"].fillna("").astype(str)
-    for num_col in ["Tiền phòng", "Điện cũ", "Điện mới", "Tiền nước", "Tiền rác", "An ninh", "Tiền khác"]:
+    df["Điện cũ"] = pd.to_numeric(df["Điện cũ"], errors="coerce").fillna(0).astype(int)
+    df["Điện mới"] = pd.to_numeric(df["Điện mới"], errors="coerce").astype("Int64")
+    for num_col in ["Tiền phòng", "Tiền nước", "Tiền rác", "An ninh", "Tiền khác"]:
         df[num_col] = pd.to_numeric(df[num_col], errors="coerce").fillna(0).astype(int)
     df["Đã thu"] = df["Đã thu"].apply(lambda x: str(x).strip().lower() in ["true", "1", "yes"])
     if changed:
@@ -806,7 +808,10 @@ def render_customer_view(df_rooms, gia_dien, thang_ghi, df_fb_all):
         return
 
     row = matched.iloc[0]
-    so_kwh = max(0, int(row["Điện mới"]) - int(row["Điện cũ"]))
+    dien_cu_val = int(pd.to_numeric(row["Điện cũ"], errors="coerce") or 0)
+    dien_moi_val = None if pd.isna(row["Điện mới"]) else int(row["Điện mới"])
+    so_kwh = max(0, dien_moi_val - dien_cu_val) if dien_moi_val is not None else 0
+    dien_moi_text = f"{dien_moi_val}" if dien_moi_val is not None else "Chưa ghi"
     tien_dien = so_kwh * gia_dien
     tien_dv = int(row["Tiền nước"]) + int(row["Tiền rác"]) + int(row["An ninh"])
     tien_khac = int(row.get("Tiền khác", 0))
@@ -846,7 +851,7 @@ def render_customer_view(df_rooms, gia_dien, thang_ghi, df_fb_all):
     with c1:
         st.markdown(f"""<div class="metric-card room"><div class="metric-title">🏢 Tiền thuê phòng</div><div class="metric-value">{row['Tiền phòng']:,.0f} đ</div><div class="metric-sub">Giá cố định hàng tháng</div></div>""", unsafe_allow_html=True)
     with c2:
-        st.markdown(f"""<div class="metric-card electric"><div class="metric-title">⚡ Tiền điện ({so_kwh} kWh)</div><div class="metric-value">{tien_dien:,.0f} đ</div><div class="metric-sub">Số cũ: {row['Điện cũ']} ➔ Mới: {row['Điện mới']} ({gia_dien:,.0f}đ)</div></div>""", unsafe_allow_html=True)
+        st.markdown(f"""<div class="metric-card electric"><div class="metric-title">⚡ Tiền điện ({so_kwh} kWh)</div><div class="metric-value">{tien_dien:,.0f} đ</div><div class="metric-sub">Số cũ: {dien_cu_val} ➔ Mới: {dien_moi_text} ({gia_dien:,.0f}đ)</div></div>""", unsafe_allow_html=True)
     with c3:
         khac_sub = f" • Khác {tien_khac:,.0f}" if tien_khac != 0 else ""
         st.markdown(f"""<div class="metric-card service"><div class="metric-title">💧 Dịch vụ & Phí khác</div><div class="metric-value">{(tien_dv + tien_khac):,.0f} đ</div><div class="metric-sub">Nước {row['Tiền nước']:,.0f} • Rác {row['Tiền rác']:,.0f} • AN {row['An ninh']:,.0f}{khac_sub}</div></div>""", unsafe_allow_html=True)
@@ -867,7 +872,7 @@ def render_customer_view(df_rooms, gia_dien, thang_ghi, df_fb_all):
             - **Phòng:** {my_room_name} ({row['Khách thuê']})
             - **Số seri công tơ:** `{seri_ct or 'Chưa cập nhật'}`
             - **Chỉ số đầu kỳ (cũ):** `{row['Điện cũ']}`
-            - **Chỉ số cuối kỳ (mới):** `{row['Điện mới']}`
+            - **Chỉ số cuối kỳ (mới):** `{dien_moi_text}`
             - **Sản lượng tiêu thụ:** **{so_kwh} kWh** × `{gia_dien:,.0f} đ` = **{tien_dien:,.0f} đ**
             """)
     else:
@@ -923,7 +928,9 @@ def get_changes_summary(orig_df, new_df):
             v2 = new_df.iloc[i][col]
             if pd.isna(v1) and pd.isna(v2):
                 continue
-            if str(v1) != str(v2):
+            v1_cmp = "" if pd.isna(v1) else str(v1)
+            v2_cmp = "" if pd.isna(v2) else str(v2)
+            if v1_cmp != v2_cmp:
                 row_diffs.append(f"**{col}**: `{v1}` ➔ `{v2}`")
         if row_diffs:
             changes.append(f"✏️ **{phong_name}** — " + ", ".join(row_diffs))
@@ -1031,7 +1038,9 @@ def confirm_close_month_dialog(df_rooms, calc_df, thang_ghi, gia_dien):
             old_hist = load_history()
             save_history(pd.concat([record_df, old_hist], ignore_index=True) if not old_hist.empty else record_df)
             next_df = df_rooms.copy()
-            next_df["Điện cũ"] = next_df["Điện mới"]
+            dien_moi_thang_truoc = pd.to_numeric(next_df["Điện mới"], errors="coerce").fillna(0).astype(int)
+            next_df["Điện cũ"] = dien_moi_thang_truoc
+            next_df["Điện mới"] = pd.Series([pd.NA] * len(next_df), index=next_df.index, dtype="Int64")
             next_df["Tiền khác"] = 0
             next_df["Ghi chú"] = ""
             next_df["Đã thu"] = False
@@ -1058,7 +1067,7 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
     <div class="hero-banner">
         <h1>🏠 Xóm Trọ Minh Quân — Bảng Điều Khiển Chủ Trọ</h1>
         <p style="font-weight: 700; color: #ffffff !important; font-size: 15px; margin-top: 4px;">📍 Thôn Mẫn Xá - Xã Yên Phong - Tỉnh Bắc Ninh</p>
-        <p>📅 Kỳ thu hiện tại: <strong>{thang_ghi_saved}</strong> &nbsp;|&nbsp; ⚡ Đơn giá điện: <strong>{gia_dien_saved:,.0f} đ/kWh</strong> &nbsp;|&nbsp; 🏘️ Quy mô: <strong>{len(df)} phòng</strong></p>
+        <p>📅 Kỳ thu hiện tại: <strong>{thang_ghi_saved}</strong>  |  ⚡ Đơn giá điện: <strong>{gia_dien_saved:,.0f} đ/kWh</strong>  |  🏘️ Quy mô: <strong>{len(df)} phòng</strong></p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -1157,7 +1166,7 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
                 "Tiền nước": st.column_config.NumberColumn(format="%d đ", min_value=0, step=10000),
                 "Tiền rác": st.column_config.NumberColumn(format="%d đ", min_value=0, step=5000),
                 "An ninh": st.column_config.NumberColumn(format="%d đ", min_value=0, step=5000),
-                "Tiền khác": st.column_config.NumberColumn(format="%d đ", step=10000),
+                "Tiền khác": st.column_config.NumberColumn(format="%d đ", min_value=0, step=10000),
                 "Ghi chú": st.column_config.TextColumn(width="medium"),
             }
         )
@@ -1168,7 +1177,9 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
             confirm_instant_change_dialog(edited_full_df, pending_changes)
 
         calc_df = df.copy()
-        calc_df["Số kWh"] = calc_df["Điện mới"] - calc_df["Điện cũ"]
+        dien_cu_s = pd.to_numeric(calc_df["Điện cũ"], errors="coerce").fillna(0)
+        dien_moi_s = pd.to_numeric(calc_df["Điện mới"], errors="coerce")
+        calc_df["Số kWh"] = (dien_moi_s - dien_cu_s).where(dien_moi_s.notna(), 0).astype(int)
         calc_df["Tiền điện"] = calc_df["Số kWh"].apply(lambda x: x * gia_dien if x >= 0 else 0)
         calc_df["Dịch vụ (Nước+Rác+AN)"] = calc_df["Tiền nước"] + calc_df["Tiền rác"] + calc_df["An ninh"]
         calc_df["Tổng cộng"] = calc_df["Tiền phòng"] + calc_df["Tiền điện"] + calc_df["Dịch vụ (Nước+Rác+AN)"] + calc_df["Tiền khác"]
