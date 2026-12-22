@@ -55,20 +55,6 @@ def _is_quota_429(err: Exception) -> bool:
 def _cache_table_key(sheet_name: str) -> str:
     return f"_cached_df_{sheet_name}"
 
-def backup_meter_photo(room_name, b64_img):
-    try:
-        df_p = read_table("meter_photos", "meter_photos.csv")
-        if df_p is None:
-            return
-        if df_p.empty or "Phòng" not in df_p.columns or "Ảnh công tơ" not in df_p.columns:
-            df_p = pd.DataFrame(columns=["Phòng", "Ảnh công tơ"])
-        df_p = df_p[df_p["Phòng"].astype(str) != str(room_name)]
-        if b64_img:
-            df_p = pd.concat([df_p, pd.DataFrame([{"Phòng": str(room_name), "Ảnh công tơ": str(b64_img)}])], ignore_index=True)
-        write_table(df_p, "meter_photos", "meter_photos.csv")
-    except Exception:
-        pass
-
 def render_notification_bell_and_history(df_fb, is_admin=True, room_filter=None):
     if df_fb is None or df_fb.empty:
         st.markdown("""
@@ -196,41 +182,6 @@ def save_feedback(df_fb):
     cleaned = cleaned[expected_cols].fillna("").astype(str)
     st.session_state.last_good_fb = cleaned.copy()
     write_table(cleaned, "feedback", FEEDBACK_FILE)
-
-def send_admin_reply_email(to_email, room_name, tenant_name, issue_text, status_text, reply_text):
-    sender_email, app_password = get_email_credentials()
-    if not sender_email or not app_password:
-        return False, "Chưa cấu hình [email] trong Secrets."
-    if not to_email or "@" not in str(to_email):
-        return False, "Phòng này chưa có địa chỉ Email khách."
-    try:
-        msg = MIMEMultipart()
-        msg["From"] = f"Xóm Trọ Minh Quân <{sender_email}>"
-        msg["To"] = str(to_email).strip()
-        msg["Subject"] = f"💬 [Phản hồi từ Chủ trọ] {room_name} - Xóm Trọ Minh Quân"
-
-        reply_section = reply_text.strip() if str(reply_text).strip() else "(Chủ trọ đã cập nhật trạng thái xử lý yêu cầu của bạn)"
-        body = f"""📢 THÔNG BÁO PHẢN HỒI TỪ CHỦ TRỌ XÓM TRỌ MINH QUÂN
-📍 Địa chỉ: Thôn Mẫn Xá - Xã Yên Phong - Tỉnh Bắc Ninh
-🏠 Phòng: {room_name} ({tenant_name})
-📌 Trạng thái xử lý: {status_text}
-------------------------
-📝 Nội dung bạn đã gửi:
-{issue_text}
-
-💬 Phản hồi của Chủ trọ:
-{reply_section}
-------------------------
-🌐 Bạn có thể theo dõi trực tiếp tại: {DEFAULT_APP_URL}
-Cảm ơn anh/chị đã thông báo cho Xóm Trọ Minh Quân!"""
-        msg.attach(MIMEText(body, "plain", "utf-8"))
-
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
-            server.login(sender_email, app_password)
-            server.sendmail(sender_email, str(to_email).strip(), msg.as_string())
-        return True, "Đã gửi email thông báo cho khách thành công!"
-    except Exception as e:
-        return False, str(e)
 
 def send_feedback_to_admin(room_name, tenant_name, feedback_text):
     sender_email, app_password = get_email_credentials()
@@ -417,6 +368,7 @@ def send_invoice_email(to_email, subject, body_text, meter_img_b64="", old_meter
         msg["To"] = to_email
         msg["Subject"] = subject
         msg.attach(MIMEText(body_text, "plain", "utf-8"))
+
         def _attach_b64_image(b64_data, filename):
             if b64_data and str(b64_data).startswith("data:image"):
                 try:
@@ -432,6 +384,7 @@ def send_invoice_email(to_email, subject, body_text, meter_img_b64="", old_meter
         safe_ky = str(ky_thu or "").replace("/", "-")
         _attach_b64_image(old_meter_img_b64, f"dong_ho_cu_{safe_room}_{safe_ky}_chi_so_{dien_cu}.jpg")
         _attach_b64_image(meter_img_b64, f"dong_ho_moi_{safe_room}_{safe_ky}_chi_so_{dien_moi}.jpg")
+
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
             server.login(sender_email, app_password)
             server.sendmail(sender_email, to_email, msg.as_string())
@@ -610,6 +563,8 @@ def write_table(df, sheet_name, csv_file):
 
 if "editor_key" not in st.session_state:
     st.session_state.editor_key = 0
+if "photo_ver" not in st.session_state:
+    st.session_state.photo_ver = 0
 if "role" not in st.session_state:
     st.session_state.role = None
 if "customer_room" not in st.session_state:
@@ -963,45 +918,6 @@ def render_customer_view(df_rooms, gia_dien, thang_ghi, df_fb_all):
     else:
         st.info("Chưa có dữ liệu lịch sử các tháng trước.")
 
-def get_changes_summary(orig_df, new_df):
-    changes = []
-    min_len = min(len(orig_df), len(new_df))
-    for i in range(min_len):
-        row_diffs = []
-        phong_name = new_df.iloc[i]["Phòng"] if pd.notna(new_df.iloc[i]["Phòng"]) else f"Dòng {i+1}"
-        for col in orig_df.columns:
-            if col == "Ảnh công tơ":
-                continue
-            v1 = orig_df.iloc[i][col]
-            v2 = new_df.iloc[i][col]
-            if pd.isna(v1) and pd.isna(v2):
-                continue
-            v1_cmp = "" if pd.isna(v1) else str(v1)
-            v2_cmp = "" if pd.isna(v2) else str(v2)
-            if v1_cmp != v2_cmp:
-                row_diffs.append(f"**{col}**: `{v1}` ➔ `{v2}`")
-        if row_diffs:
-            changes.append(f"✏️ **{phong_name}** — " + ", ".join(row_diffs))
-    return changes
-
-@st.dialog("⚠️ Xác nhận thay đổi")
-def confirm_instant_change_dialog(edited_df, changes_list):
-    st.write("Bạn có muốn lưu thay đổi vừa nhập không?")
-    for item in changes_list:
-        st.info(item)
-    c1, c2 = st.columns(2)
-    with c1:
-        if st.button("✅ Đồng ý & Lưu luôn", type="primary", use_container_width=True):
-            write_table(edited_df, "rooms", ROOMS_FILE)
-            st.session_state.editor_key += 1
-            st.toast("Đã lưu thay đổi!", icon="✅")
-            st.rerun()
-    with c2:
-        if st.button("❌ Hủy (Hoàn tác)", use_container_width=True):
-            st.session_state.editor_key += 1
-            st.toast("Đã hủy thay đổi!", icon="↩️")
-            st.rerun()
-
 @st.dialog("⚠️ Xác nhận thêm phòng mới")
 def confirm_add_room_dialog(new_room_data):
     st.write("Bạn có chắc chắn muốn **thêm phòng mới** này vào danh sách không?")
@@ -1119,6 +1035,7 @@ def confirm_close_month_dialog(df_rooms, calc_df, thang_ghi, gia_dien):
             if next_thang != thang_ghi:
                 save_config(gia_dien, next_thang)
             st.session_state.editor_key += 1
+            st.session_state.photo_ver += 1
             st.toast(f"Đã chốt sổ {thang_ghi} và chuyển sang kỳ {next_thang}!", icon="🎉")
             st.rerun()
     with c2:
@@ -1137,7 +1054,7 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
     <div class="hero-banner">
         <h1>🏠 Xóm Trọ Minh Quân — Bảng Điều Khiển Chủ Trọ</h1>
         <p style="font-weight: 700; color: #ffffff !important; font-size: 15px; margin-top: 4px;">📍 Thôn Mẫn Xá - Xã Yên Phong - Tỉnh Bắc Ninh</p>
-        <p>📅 Kỳ thu hiện tại: <strong>{thang_ghi_saved}</strong>  |  ⚡ Đơn giá điện: <strong>{gia_dien_saved:,.0f} đ/kWh</strong>  |  🏘️ Quy mô: <strong>{len(df)} phòng</strong></p>
+        <p>📅 Kỳ thu hiện tại: <strong>{thang_ghi_saved}</strong> &nbsp;|&nbsp; ⚡ Đơn giá điện: <strong>{gia_dien_saved:,.0f} đ/kWh</strong> &nbsp;|&nbsp; 🏘️ Quy mô: <strong>{len(df)} phòng</strong></p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -1309,16 +1226,18 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
         st.subheader(f"📸 Bảng ảnh chụp đồng hồ công tơ điện — Kỳ {thang_ghi}")
         col_info, col_restore = st.columns([3, 1.3])
         with col_info:
-            st.info("Tải ảnh chụp mặt đồng hồ điện của từng phòng lên đây.")
+            st.info("Tải ảnh chụp mặt đồng hồ điện của từng phòng lên đây (lưu thẳng 1 lần vào `rooms` để tránh nghẽn quota).")
         with col_restore:
-            if st.button("🔄 Khôi phục ảnh dự phòng", use_container_width=True, help="Chỉ gọi sheet meter_photos khi bạn bấm nút này để tiết kiệm quota API"):
+            if st.button("🔄 Khôi phục ảnh dự phòng", use_container_width=True, help="Chỉ gọi sheet meter_photos khi bạn bấm nút này"):
                 restored_cnt = restore_missing_photos_from_backup(df)
                 if restored_cnt > 0:
                     st.success(f"Đã khôi phục {restored_cnt} ảnh!")
+                    st.session_state.photo_ver += 1
                     st.rerun()
                 else:
                     st.info("Không có ảnh mới cần khôi phục.")
 
+        p_ver = st.session_state.photo_ver
         for idx_start in range(0, len(df), 2):
             cols_grid = st.columns(2)
             for offset in range(2):
@@ -1332,20 +1251,27 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
                     st.markdown(f"""<div class="meter-card"><span class="meter-badge">🏠 {phong_r} — {row_r['Khách thuê']}</span><br/><span style="font-size:13px; color:#334155;">🔌 Seri: <strong>{str(row_r['Seri công tơ']).strip() or 'Chưa có'}</strong> | ⚡ Cũ: <strong>{row_r['Điện cũ']}</strong> ➔ Mới: <strong>{row_r['Điện mới']}</strong></span></div>""", unsafe_allow_html=True)
                     if anh_r and anh_r.startswith("data:image"):
                         st.image(anh_r, caption=f"Ảnh đồng hồ {phong_r}", use_container_width=True)
-                        if st.button(f"🗑️ Xóa ảnh của {phong_r}", key=f"del_img_{idx_r}"):
+                        if st.button(f"🗑️ Xóa ảnh của {phong_r}", key=f"del_img_{idx_r}_{p_ver}"):
                             df_upd = df.copy()
                             df_upd.at[idx_r, "Ảnh công tơ"] = ""
                             write_table(df_upd, "rooms", ROOMS_FILE)
-                            backup_meter_photo(phong_r, "")
+                            st.session_state.photo_ver += 1
+                            st.toast(f"Đã xóa ảnh {phong_r}", icon="🗑️")
                             st.rerun()
-                    up_file = st.file_uploader(f"Tải ảnh {phong_r}", type=["jpg", "jpeg", "png", "webp"], key=f"up_meter_{idx_r}", label_visibility="collapsed")
-                    if up_file is not None and st.button(f"💾 Lưu ảnh đồng hồ cho {phong_r}", key=f"save_img_{idx_r}", type="primary", use_container_width=True):
+                    up_file = st.file_uploader(
+                        f"Tải ảnh {phong_r}",
+                        type=["jpg", "jpeg", "png", "webp"],
+                        key=f"up_meter_{idx_r}_{p_ver}",
+                        label_visibility="collapsed"
+                    )
+                    if up_file is not None and st.button(f"💾 Lưu ảnh đồng hồ cho {phong_r}", key=f"save_img_{idx_r}_{p_ver}", type="primary", use_container_width=True):
                         b64_img = compress_image_to_base64(up_file)
                         if b64_img:
                             df_upd = df.copy()
                             df_upd.at[idx_r, "Ảnh công tơ"] = b64_img
                             write_table(df_upd, "rooms", ROOMS_FILE)
-                            backup_meter_photo(phong_r, b64_img)
+                            st.session_state.photo_ver += 1
+                            st.toast(f"Đã lưu ảnh {phong_r}", icon="✅")
                             st.rerun()
 
     with tab3:
