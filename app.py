@@ -407,7 +407,7 @@ def compress_image_to_base64(uploaded_file, max_width=560, quality=52):
         st.error(f"Lỗi xử lý ảnh: {e}")
         return ""
 
-def send_invoice_email(to_email, subject, body_text, meter_img_b64=""):
+def send_invoice_email(to_email, subject, body_text, meter_img_b64="", old_meter_img_b64="", room_name="", ky_thu="", dien_cu="", dien_moi=""):
     sender_email, app_password = get_email_credentials()
     if not sender_email or not app_password:
         return False, "Chưa cấu hình [email] trong Secrets của Streamlit Cloud."
@@ -417,21 +417,49 @@ def send_invoice_email(to_email, subject, body_text, meter_img_b64=""):
         msg["To"] = to_email
         msg["Subject"] = subject
         msg.attach(MIMEText(body_text, "plain", "utf-8"))
-        if meter_img_b64 and meter_img_b64.startswith("data:image"):
-            try:
-                raw_b64 = meter_img_b64.split(",", 1)[1]
-                img_bytes = base64.b64decode(raw_b64)
-                img_part = MIMEImage(img_bytes, _subtype="jpeg")
-                img_part.add_header("Content-Disposition", "attachment", filename="anh_cong_to_dien.jpg")
-                msg.attach(img_part)
-            except Exception:
-                pass
+        def _attach_b64_image(b64_data, filename):
+            if b64_data and str(b64_data).startswith("data:image"):
+                try:
+                    raw_b64 = str(b64_data).split(",", 1)[1]
+                    img_bytes = base64.b64decode(raw_b64)
+                    img_part = MIMEImage(img_bytes, _subtype="jpeg")
+                    img_part.add_header("Content-Disposition", "attachment", filename=filename)
+                    msg.attach(img_part)
+                except Exception:
+                    pass
+
+        safe_room = "".join(c if c.isalnum() else "_" for c in str(room_name or "phong")).strip("_") or "phong"
+        safe_ky = str(ky_thu or "").replace("/", "-")
+        _attach_b64_image(old_meter_img_b64, f"dong_ho_cu_{safe_room}_{safe_ky}_chi_so_{dien_cu}.jpg")
+        _attach_b64_image(meter_img_b64, f"dong_ho_moi_{safe_room}_{safe_ky}_chi_so_{dien_moi}.jpg")
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
             server.login(sender_email, app_password)
             server.sendmail(sender_email, to_email, msg.as_string())
         return True, "Thành công"
     except Exception as e:
         return False, str(e)
+
+def get_previous_meter_photo_from_history(room_name, current_ky=""):
+    try:
+        hist_df = load_history()
+        if hist_df is None or hist_df.empty:
+            return ""
+        if "Phòng" not in hist_df.columns or "Ảnh công tơ" not in hist_df.columns:
+            return ""
+        sub = hist_df[hist_df["Phòng"].astype(str).str.strip() == str(room_name).strip()]
+        if sub.empty:
+            return ""
+        if current_ky and "Kỳ thu" in sub.columns:
+            sub_other = sub[sub["Kỳ thu"].astype(str).str.strip() != str(current_ky).strip()]
+            if not sub_other.empty:
+                sub = sub_other
+        for _, r_h in sub.iterrows():
+            img_h = str(r_h.get("Ảnh công tơ", "")).strip()
+            if img_h.startswith("data:image"):
+                return img_h
+    except Exception:
+        pass
+    return ""
 
 def build_invoice_message(row_p, thang_ghi, gia_dien):
     seri_line = f" (Công tơ: {row_p['Seri công tơ']})" if str(row_p.get('Seri công tơ', '')).strip() else ""
@@ -440,7 +468,19 @@ def build_invoice_message(row_p, thang_ghi, gia_dien):
         note_txt = f" ({row_p['Ghi chú']})" if str(row_p.get('Ghi chú', '')).strip() else ""
         khac_line = f"\n• Khoản khác{note_txt}: {int(row_p.get('Tiền khác', 0)):,.0f} đ"
     trang_thai = "✅ Đã thanh toán" if row_p.get("Đã thu", False) else "⏳ Chưa thanh toán"
-    photo_note = "\n📸 Ảnh chụp chỉ số công tơ điện đã được đính kèm & hiển thị trực tiếp trên web!" if str(row_p.get("Ảnh công tơ", "")).strip() else ""
+    has_new_photo = str(row_p.get("Ảnh công tơ", "")).strip().startswith("data:image")
+    old_photo_b64 = get_previous_meter_photo_from_history(row_p.get("Phòng", ""), thang_ghi)
+    has_old_photo = bool(old_photo_b64)
+    photo_lines = []
+    if has_old_photo:
+        photo_lines.append(f"• Ảnh đồng hồ KỲ TRƯỚC (chỉ số cũ {int(row_p['Điện cũ']):,.0f}): đã đính kèm (dong_ho_cu_...)")
+    else:
+        photo_lines.append(f"• Ảnh đồng hồ KỲ TRƯỚC (chỉ số cũ {int(row_p['Điện cũ']):,.0f}): chưa có ảnh lưu trong lịch sử")
+    if has_new_photo:
+        photo_lines.append(f"• Ảnh đồng hồ KỲ NÀY (chỉ số mới {int(row_p['Điện mới']):,.0f}): đã đính kèm (dong_ho_moi_...)")
+    else:
+        photo_lines.append(f"• Ảnh đồng hồ KỲ NÀY (chỉ số mới {int(row_p['Điện mới']):,.0f}): chưa tải ảnh lên hệ thống")
+    photo_note = "\n📸 ĐỐI CHIẾU ẢNH CÔNG TƠ ĐÍNH KÈM:\n" + "\n".join(photo_lines)
     return f"""📢 THÔNG BÁO TIỀN PHÒNG XÓM TRỌ MINH QUÂN - KỲ {thang_ghi}
 📍 Địa chỉ: Thôn Mẫn Xá - Xã Yên Phong - Tỉnh Bắc Ninh
 🏠 Phòng: {row_p['Phòng']} ({row_p['Khách thuê']}){seri_line}
@@ -500,7 +540,7 @@ def get_gsheet_client():
         pass
     return None
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def _fetch_gsheet_records(sheet_name):
     sh = get_gsheet_client()
     if sh is None:
@@ -549,7 +589,7 @@ def write_table(df, sheet_name, csv_file):
     st.session_state[cache_key] = df.copy()
     sh = get_gsheet_client()
     if sh is not None:
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 try:
                     ws = sh.worksheet(sheet_name)
@@ -561,7 +601,7 @@ def write_table(df, sheet_name, csv_file):
                 _fetch_gsheet_records.clear()
                 return
             except Exception as e:
-                if _is_quota_429(e) and attempt < 1:
+                if _is_quota_429(e) and attempt < 2:
                     time.sleep(1.5 * (2 ** attempt))
                     continue
                 st.error(f"Lỗi ghi Google Sheets: {e}")
@@ -1015,7 +1055,18 @@ def confirm_batch_email_dialog(calc_df, thang_ghi, gia_dien):
             for idx_step, (_, r) in enumerate(valid_rooms.iterrows(), start=1):
                 subj = f"[Xóm Trọ Minh Quân] Thông báo tiền phòng kỳ {thang_ghi} - {r['Phòng']}"
                 body = build_invoice_message(r, thang_ghi, gia_dien)
-                success, err = send_invoice_email(r["Email khách"], subj, body, str(r.get("Ảnh công tơ", "")))
+                old_photo_b64 = get_previous_meter_photo_from_history(r.get("Phòng", ""), thang_ghi)
+                success, err = send_invoice_email(
+                    r["Email khách"],
+                    subj,
+                    body,
+                    meter_img_b64=str(r.get("Ảnh công tơ", "")),
+                    old_meter_img_b64=old_photo_b64,
+                    room_name=r.get("Phòng", ""),
+                    ky_thu=thang_ghi,
+                    dien_cu=int(r.get("Điện cũ", 0)),
+                    dien_moi=int(r.get("Điện mới", 0)),
+                )
                 (ok_list if success else fail_list).append(f"{r['Phòng']}: {err if not success else r['Email khách']}")
                 progress.progress(idx_step / len(valid_rooms))
             if ok_list:
@@ -1038,7 +1089,18 @@ def confirm_close_month_dialog(df_rooms, calc_df, thang_ghi, gia_dien):
             if auto_send_mail:
                 for _, r in valid_emails.iterrows():
                     subj = f"[Xóm Trọ Minh Quân] Thông báo tiền phòng kỳ {thang_ghi} - {r['Phòng']}"
-                    send_invoice_email(r["Email khách"], subj, build_invoice_message(r, thang_ghi, gia_dien), str(r.get("Ảnh công tơ", "")))
+                    old_photo_b64 = get_previous_meter_photo_from_history(r.get("Phòng", ""), thang_ghi)
+                    send_invoice_email(
+                        r["Email khách"],
+                        subj,
+                        build_invoice_message(r, thang_ghi, gia_dien),
+                        meter_img_b64=str(r.get("Ảnh công tơ", "")),
+                        old_meter_img_b64=old_photo_b64,
+                        room_name=r.get("Phòng", ""),
+                        ky_thu=thang_ghi,
+                        dien_cu=int(r.get("Điện cũ", 0)),
+                        dien_moi=int(r.get("Điện mới", 0)),
+                    )
             record_df = calc_df.drop(columns=[c for c in ["Mật khẩu phòng"] if c in calc_df.columns]).copy()
             record_df.insert(0, "Kỳ thu", thang_ghi)
             record_df.insert(1, "Ngày chốt", get_vn_now().strftime("%d/%m/%Y %H:%M"))
@@ -1056,7 +1118,6 @@ def confirm_close_month_dialog(df_rooms, calc_df, thang_ghi, gia_dien):
             write_table(next_df, "rooms", ROOMS_FILE)
             if next_thang != thang_ghi:
                 save_config(gia_dien, next_thang)
-            st.session_state.pop("draft_rooms_df", None)
             st.session_state.editor_key += 1
             st.toast(f"Đã chốt sổ {thang_ghi} và chuyển sang kỳ {next_thang}!", icon="🎉")
             st.rerun()
@@ -1304,7 +1365,18 @@ def render_admin_view(df, gia_dien_saved, thang_ghi_saved, df_fb_admin):
                 msg = build_invoice_message(row_p, thang_ghi, gia_dien)
                 email_hien_tai = str(row_p.get("Email khách", "")).strip()
                 if email_hien_tai and st.button(f"📧 Gửi ngay qua Email tới {email_hien_tai}", type="primary", use_container_width=True):
-                    ok, err = send_invoice_email(email_hien_tai, f"[Xóm Trọ Minh Quân] Thông báo tiền phòng kỳ {thang_ghi} - {row_p['Phòng']}", msg, str(row_p.get("Ảnh công tơ", "")))
+                    old_photo_b64 = get_previous_meter_photo_from_history(row_p.get("Phòng", ""), thang_ghi)
+                    ok, err = send_invoice_email(
+                        email_hien_tai,
+                        f"[Xóm Trọ Minh Quân] Thông báo tiền phòng kỳ {thang_ghi} - {row_p['Phòng']}",
+                        msg,
+                        meter_img_b64=str(row_p.get("Ảnh công tơ", "")),
+                        old_meter_img_b64=old_photo_b64,
+                        room_name=row_p.get("Phòng", ""),
+                        ky_thu=thang_ghi,
+                        dien_cu=int(row_p.get("Điện cũ", 0)),
+                        dien_moi=int(row_p.get("Điện mới", 0)),
+                    )
                     st.success(f"✅ Đã gửi hóa đơn cho {row_p['Phòng']}!") if ok else st.error(f"❌ Lỗi: {err}")
                 st.code(msg, language="text")
 
